@@ -858,3 +858,61 @@ fn cancelling_an_erase_stops_between_chunks() {
     );
     assert_eq!(mock.sent(OB_CMD_ERASE).len(), 2);
 }
+
+/* --- preparing and executing separately --------------------------------- */
+
+#[test]
+fn a_prepared_flash_can_be_read_and_then_runs_as_planned() {
+    let image = test_image(100);
+    let crc = image.crc32();
+    let mut mock = device_accepting(3);
+    mock.expect(|req| vec![status_ok(req)]); // COMMIT
+    mock.expect(move |req| {
+        let mut p = vec![OB_OK];
+        p.extend_from_slice(&crc.to_le_bytes());
+        vec![ok_resp(req, p)]
+    });
+    mock.expect(|req| vec![status_ok(req)]); // BOOT
+
+    let source = Source::Single(image);
+    let mut client = BootClient::new(&mut mock);
+    let job = prepare_flash(&mut client, &source, &FORCED, &mut ()).unwrap();
+    assert_eq!(job.info().write_base, 0x2000);
+    assert_eq!(job.image().bytes.len(), 100);
+    assert_eq!(job.plan().writes, 3);
+
+    // Executing takes the job, and with it the client it was prepared on.
+    let done = execute_flash(job, &mut ()).unwrap();
+    assert_eq!(done.boot, FlashBoot::Started);
+    assert_eq!(mock.sent(OB_CMD_WRITE).len(), 3);
+    assert_eq!(mock.sent(OB_CMD_COMMIT).len(), 1);
+}
+
+/// An image the loaders did not pad: three bytes at the write base.
+fn ragged_image() -> Source {
+    Source::Single(Image {
+        base: 0x2000,
+        bytes: vec![0xA5; 3],
+    })
+}
+
+#[test]
+fn an_image_that_is_not_whole_write_units_is_refused_before_the_erase() {
+    let mut mock = MockTransport::new();
+    expect_hello(&mut mock, OB_FEAT_CRC_LIVE, 0x70000);
+    let err = flash(&mut mock, &ragged_image(), &FORCED, &mut ()).unwrap_err();
+    assert!(format!("{err:#}").contains("4-byte write units"), "{err:#}");
+    assert_eq!(mock.log.len(), 1, "only HELLO may have been sent");
+}
+
+#[test]
+fn bless_refuses_an_image_that_is_not_whole_write_units() {
+    let mut mock = MockTransport::new();
+    expect_hello(&mut mock, OB_FEAT_CRC_LIVE, 0x70000);
+    let err = bless(&mut mock, &ragged_image(), &mut ()).unwrap_err();
+    assert!(format!("{err:#}").contains("4-byte write units"), "{err:#}");
+    assert!(
+        mock.sent(OB_CMD_COMMIT).is_empty(),
+        "COMMIT must not be sent"
+    );
+}

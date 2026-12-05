@@ -15,6 +15,12 @@ name = "openboot"
 path = "src/main.rs"
 required-features = ["cli"]
 
+# tests/cli.rs runs the binary, which only the `cli` feature builds.
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["cli"]
+
 [features]
 default = ["cli"]
 # The command-line front end. A program that only links the library can turn

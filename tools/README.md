@@ -231,7 +231,10 @@ openboot = { git = "https://github.com/openkeyboard-org/OpenBoot", default-featu
   found. `console` is the CLI's rendering of those events as text.
 - `flows::prepare_flash` and `flows::execute_flash` split a flash at the point
   where the plan is known and nothing has been changed, for a caller that
-  shows the plan before going on.
+  shows the plan before going on. The job `prepare_flash` returns keeps hold
+  of the client and is used up by `execute_flash`: the flash goes to the
+  device that was checked, and another attempt starts from a new
+  `prepare_flash`.
 - An observer can stop a flash or an erase between requests, up to and not
   including COMMIT. The flow then returns `flows::Cancelled`; the device stays
   in the bootloader with its session open, and booting it is the caller's

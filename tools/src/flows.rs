@@ -169,8 +169,9 @@ pub enum Event<'a> {
 pub trait Observer {
     fn event(&mut self, event: Event<'_>);
 
-    /// Asked before every ERASE and WRITE request and once more before
-    /// COMMIT. Returning true ends the flow there with [`Cancelled`].
+    /// Asked before every ERASE and WRITE request of a flash or an erase,
+    /// and in a flash once more before COMMIT. Returning true ends the flow
+    /// there with [`Cancelled`]. `bless` is a single COMMIT and never asks.
     ///
     /// It is not asked from COMMIT onwards: a committed image is finished
     /// work, and BOOT is never something to abandon half-way. Stopping does
@@ -284,7 +285,18 @@ fn check_committable(info: &DeviceInfo, image: &Image) -> Result<()> {
             DeviceInfo::slot_name(info.write_slot)
         );
     }
-    check_in_write_window(info, image.base, image.bytes.len())
+    // WRITE carries whole write units and COMMIT attests a whole number of
+    // them, so the device refuses any other length - for a flash only after
+    // the slot has been erased. The file loaders pad; an image built by hand
+    // may not have been.
+    let (len, unit) = (image.bytes.len(), usize::from(info.write_align));
+    if len == 0 || len % unit != 0 {
+        bail!(
+            "image is {len} bytes, which is not a whole number of the \
+             device's {unit}-byte write units; pad it with 0xFF"
+        );
+    }
+    check_in_write_window(info, image.base, len)
 }
 
 /// Bytes per WRITE frame. DeviceInfo parsing has already enforced the
@@ -358,7 +370,8 @@ fn boot_device(client: &mut BootClient, mode: BootMode) -> Result<()> {
 
 /* --- flows --------------------------------------------------------------- */
 
-/// HELLO, and what the device said about itself.
+/// HELLO, and what the device said about itself. It takes no observer: the
+/// returned [`DeviceInfo`] is all there is to report.
 pub fn probe(transport: &mut dyn Transport) -> Result<DeviceInfo> {
     let mut client = BootClient::new(transport);
     Ok(client.hello()?)
@@ -433,11 +446,41 @@ fn plan_flash(info: &DeviceInfo, image: &Image, opts: &FlashOpts) -> Result<Flas
 /// A flash that has been checked against a live device and not yet started:
 /// the device that answered, the image chosen for the slot it offered, and
 /// the plan derived from the two. [`execute_flash`] runs exactly this.
-#[derive(Debug, Clone)]
-pub struct FlashJob<'s> {
-    pub info: DeviceInfo,
-    pub image: &'s Image,
-    pub plan: FlashPlan,
+///
+/// The three are read-only, because the plan is only true of that image on
+/// that device. The job also keeps hold of the client it was prepared on, so
+/// until it is executed or dropped nothing else can use that client: the
+/// flash goes to the device that answered, in the session its HELLO opened.
+pub struct FlashJob<'c, 't, 's> {
+    client: &'c mut BootClient<'t>,
+    info: DeviceInfo,
+    image: &'s Image,
+    plan: FlashPlan,
+}
+
+impl<'s> FlashJob<'_, '_, 's> {
+    /// What the device said about itself in the HELLO this job was built on.
+    pub fn info(&self) -> &DeviceInfo {
+        &self.info
+    }
+
+    /// The image chosen for the slot the device offered.
+    pub fn image(&self) -> &'s Image {
+        self.image
+    }
+
+    pub fn plan(&self) -> &FlashPlan {
+        &self.plan
+    }
+}
+
+impl fmt::Debug for FlashJob<'_, '_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlashJob")
+            .field("info", &self.info)
+            .field("plan", &self.plan)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a completed flash did.
@@ -460,14 +503,14 @@ pub struct FlashReport {
 /// session, which stops the bootloader's idle auto-boot until the device is
 /// booted or reset.
 ///
-/// `client` must be the one later handed to [`execute_flash`]: a second HELLO
-/// in between would restart the device's session.
-pub fn prepare_flash<'s>(
-    client: &mut BootClient,
+/// The job borrows `client` until it is executed or dropped, so no second
+/// HELLO, which would restart the device's session, can come in between.
+pub fn prepare_flash<'c, 't, 's>(
+    client: &'c mut BootClient<'t>,
     source: &'s Source,
     opts: &FlashOpts,
     observer: &mut dyn Observer,
-) -> Result<FlashJob<'s>> {
+) -> Result<FlashJob<'c, 't, 's>> {
     let info = client.hello()?;
     observer.event(Event::Device(&info));
 
@@ -479,17 +522,29 @@ pub fn prepare_flash<'s>(
 
     let plan = plan_flash(&info, image, opts)?;
     observer.event(Event::FlashPlanned(&plan));
-    Ok(FlashJob { info, image, plan })
+    Ok(FlashJob {
+        client,
+        info,
+        image,
+        plan,
+    })
 }
 
 /// Chunked ERASE -> sequential WRITEs -> COMMIT -> optional CRC cross-check
-/// -> BOOT, exactly as `job` planned it.
-pub fn execute_flash(
-    client: &mut BootClient,
-    job: &FlashJob,
-    observer: &mut dyn Observer,
-) -> Result<FlashDone> {
-    let (image, p) = (job.image, &job.plan);
+/// -> BOOT, exactly as `job` planned it, on the client it was prepared on.
+///
+/// The job is used up. After a failure or a cancel, start again from
+/// [`prepare_flash`]: once a WRITE has been acknowledged, erasing the slot a
+/// second time voids the device's stream CRC, and without `FEAT_CRC_LIVE`
+/// the COMMIT that follows is refused. The new HELLO starts a new run.
+pub fn execute_flash(job: FlashJob<'_, '_, '_>, observer: &mut dyn Observer) -> Result<FlashDone> {
+    let FlashJob {
+        client,
+        image,
+        plan,
+        ..
+    } = job;
+    let p = &plan;
 
     // ERASE. The device invalidates the boot record before the session's
     // first mutation, so an interrupted update stays in the bootloader.
@@ -578,17 +633,14 @@ pub fn flash(
 ) -> Result<FlashReport> {
     let mut client = BootClient::new(transport);
     let job = prepare_flash(&mut client, source, opts, observer)?;
+    let (info, plan) = (job.info.clone(), job.plan.clone());
     let done = if opts.force {
-        Some(execute_flash(&mut client, &job, observer)?)
+        Some(execute_flash(job, observer)?)
     } else {
         observer.event(Event::DryRun(Mutation::Flash));
         None
     };
-    Ok(FlashReport {
-        info: job.info,
-        plan: job.plan,
-        done,
-    })
+    Ok(FlashReport { info, plan, done })
 }
 
 /// Read-only comparison: device CRC over `[base, base+len)` vs local image.
